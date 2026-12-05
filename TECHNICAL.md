@@ -69,6 +69,23 @@ node dist/cc-hook.js --status   # Check status
 
 Respects private mode. When capture is off, nothing is recorded.
 
+### Fast Capture: Local OpenAI Key File (Optional)
+
+The Stop hook runs synchronously after every turn under a 30s timeout. When `OPENAI_API_KEY` is not in the hook's environment, `resolveConfig()` falls back to 1Password (`op read`), which is a network round-trip of up to ~10s on every capturing turn.
+
+To skip that shell-out, provision a local plaintext key file once. Secret resolution order is: `OPENAI_API_KEY` env var, then `~/.ldm/secrets/openai-api-key` (or the legacy `~/.openclaw/secrets/openai-api-key`), then `op`. The key file uses the same pattern and permissions as the existing `op-sa-token` file.
+
+Create it once, mode 0600, straight from 1Password (never commit the key, never echo it into a shell that logs):
+
+```bash
+# One-time provisioning. Pull the key from 1Password into the local key file.
+OP_SERVICE_ACCOUNT_TOKEN=$(cat ~/.openclaw/secrets/op-sa-token) \
+  op read "op://Agent Secrets/OpenAI API/api key" > ~/.ldm/secrets/openai-api-key
+chmod 600 ~/.ldm/secrets/openai-api-key
+```
+
+After this, the hook resolves the key from disk (no network, no 1Password popup). Within a single hook run, `op` lookups are also memoized, so if the key file is absent the fallback still shells out at most once per distinct secret. Optional sibling files `google-api-key` and `crystal-remote-token` follow the same order.
+
 ### Why Both?
 
 The Stop hook only fires when a session ends. Long sessions, remote disconnects, and context compactions never trigger Stop. A 72-hour session produced zero captures with Stop-only. The poller decouples capture from the session lifecycle entirely.

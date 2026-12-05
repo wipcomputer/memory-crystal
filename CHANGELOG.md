@@ -19,6 +19,182 @@
 
 
 
+## 0.7.40 (2026-07-16)
+
+# Memory Crystal v0.7.40
+
+Memory Crystal now declares its three OpenClaw agent tools in the plugin manifest: `crystal_search`, `crystal_remember`, and `crystal_forget`.
+
+OpenClaw v2026.6.11 requires plugins to declare tool ownership through `contracts.tools` before runtime registration. Without this declaration, Memory Crystal loads but its agent tools are rejected, leaving Lēsa unable to search, save, or forget Crystal memories through OpenClaw. The manifest now matches the three tools registered by `src/openclaw.ts`, restoring those tools on v2026.6.11.
+
+The declaration is metadata-only and remains compatible with the current OpenClaw v2026.4.25 runtime. No database schema, capture behavior, search behavior, or stored memory changes in this release.
+
+Closes #70.
+
+## 0.7.39-alpha.2 (2026-07-05)
+
+cc-hook fast capture: incremental transcript scan with rotation reset, mtime+size memory-file watermark, key resolution env then local key file then op with per-process memoization
+
+## 0.7.39-alpha.1 (2026-07-04)
+
+cc-hook fast capture: incremental transcript scan with rotation reset, mtime+size memory-file watermark, key resolution env then local key file then op with per-process memoization (PR #129). npm publish deferred: token expired, pending Parker
+
+## 0.7.38 (2026-04-28)
+
+# Memory Crystal stops shipping `ldm-backup.sh`
+
+## Narrative
+
+Per the bin ownership decision in PR #717 design pass (Q3): the LDM CLI owns `ldm-backup.sh`; Memory Crystal drops its copy. With both packages now on the manifest model (memory-crystal v0.7.37 declared `crystal-capture.sh`; wip-ldm-os v0.4.83 declared `ldm-backup.sh` and four other LDM-owned files), the runtime resolves any cron target back to its declarer, install-time self-heal restores from canonical sources, and the manifest aggregator refuses to act when two declarers claim the same name. The remaining hygiene step is removing MC's duplicate so there is one source of truth on disk and in published artifacts. Closes the last item from the parent ticket on `wip-ldm-os-private` (`ai/product/bugs/installer/2026-04-28--cc-mini--ldm-bin-overwrite-wipes-crystal-capture.md`); refs #124.
+
+This release does not affect runtime behavior on installs that already received both packages: the LDM CLI's `wipLdmOs.binFiles` is the authoritative source for `ldm-backup.sh`, and `ldm install` keeps it deployed at `~/.ldm/bin/ldm-backup.sh`. The MC-side change just stops competing for the file and removes it from MC's published artifact and `crystal init` flow.
+
+## What changed
+
+- **`openclaw.plugin.json`** unchanged. MC continues to declare only `crystal-capture.sh` in `binFiles`, so the runtime aggregator never saw a manifest-level conflict on `ldm-backup.sh` from this side.
+- **`package.json` `files`** drops `scripts/ldm-backup.sh`. The published npm tarball no longer carries MC's copy.
+- **`package.json` `scripts.build`** drops the `cp scripts/ldm-backup.sh dist/` step. The build no longer copies a duplicate into `dist/`.
+- **`src/installer.ts`** Step 6 (in `runInstallOrUpdate`) replaces the `deployBackupScript()` call with a verify of `~/.ldm/bin/ldm-backup.sh`. If the file is absent, the install fails loudly with `expected ~/.ldm/bin/ldm-backup.sh (LDM CLI-owned); run "ldm install" first`.
+- **`src/cli.ts`** `crystal backup setup` replaces `deployBackupScript()` with the same verify and a clear error message pointing at `ldm install`. `crystal backup` (no subcommand) updates its missing-file message from "Run crystal init first" to "Run ldm install first".
+- **`deployBackupScript`** import is removed from both `installer.ts` and `cli.ts`. The function and `scripts/ldm-backup.sh` themselves stay in the repo for now (delete-restricted by the per-edit guard on this codebase) but are no longer called and no longer published.
+
+## Why this is safe
+
+The LDM CLI's manifest already covers `ldm-backup.sh`:
+
+- After `wip-release patch` for wip-ldm-os v0.4.83, the LDM CLI declares ownership in `package.json#wipLdmOs.binFiles`.
+- After `ldm install`, the manifest heal walk restores `~/.ldm/bin/ldm-backup.sh` from the LDM CLI's `scripts/ldm-backup.sh`.
+- `crystal backup setup` is operator-invoked and now verifies-then-installs the LaunchAgent. Failure mode: clear "run ldm install first" message instead of silently double-deploying or relying on whoever ran last.
+- `crystal init` similarly verifies-then-throws if the LDM CLI hasn't run.
+
+The only behavior change visible to operators is: `crystal init` and `crystal backup setup` now expect the LDM CLI to have run first. Since `crystal init` already delegates to `ldm install` when the LDM CLI is on PATH (`installer.ts` line 633 `runLdmInstall(repoRoot)`), this is the normal flow for every existing install.
+
+## Tests
+
+- `npm run validate:bin-manifest` ... passes.
+- `npm run build` ... passes; `dist/ldm-backup.sh` is no longer produced.
+- `node scripts/test-shim-integrity.mjs` ... still 7/7 assertions pass; capture-shim diagnostics unchanged.
+
+## What this does NOT do
+
+- **`deployBackupScript` function** stays defined in `src/ldm.ts`. The function is dead code now (no callers in the package). A future cleanup can remove it; restricted by the per-edit guard on this PR's surface.
+- **`scripts/ldm-backup.sh` file** stays in the source tree. Not in the published artifact. Removable in a future cleanup once the per-edit guard is satisfied.
+- **No runtime behavior change for already-installed operators** beyond the verify-instead-of-deploy in MC's installer paths. `~/.ldm/bin/ldm-backup.sh` keeps working because the LDM CLI manifest deploys it on every `ldm install`.
+
+## 0.7.37 (2026-04-28)
+
+# Memory Crystal declares `binFiles` for the LDM bin manifest
+
+## Narrative
+
+On 2026-04-28 a capture outage exposed the failure mode at the heart of this release: cron lines in `~/.ldm/bin/` are sticky, but the files they reference can disappear, and nothing in either Memory Crystal's or the LDM CLI's diagnostic surface said who owned what. PR #123 closed the install-time invariant and `crystal doctor --fix` recovery on the Memory Crystal side. The parent ticket on `wip-ldm-os-private` (`ai/product/bugs/installer/2026-04-28--cc-mini--ldm-bin-overwrite-wipes-crystal-capture.md`) then called for a shared ownership model so the LDM CLI could heal extension shims without hardcoded knowledge.
+
+This release contributes Memory Crystal's half of that contract: an explicit `binFiles` declaration in `openclaw.plugin.json` naming `crystal-capture.sh`, plus a prepublish validator that prevents a broken declaration from ever reaching npm. After this lands and the operator runs `ldm install` (with LDM CLI v0.4.83+), `ldm doctor` resolves Memory Crystal as the explicit owner of `crystal-capture.sh`, and the LDM CLI can self-heal a missing or non-executable shim from Memory Crystal's extension dist without any LDM-side hardcoded mapping. Closes #124.
+
+## What changed
+
+- `openclaw.plugin.json` now declares `binFiles` with one entry: `crystal-capture.sh` from `dist/crystal-capture.sh`. This lets the LDM CLI's bin-ownership manifest aggregate Crystal's shim and self-heal it during `ldm install` or `ldm doctor --fix`. Previously the LDM CLI fell back to a hard-coded match for this file; now ownership is explicit and symmetric with every other declarer.
+- `scripts/validate-bin-manifest.mjs` (new) runs from `prepublishOnly` after `npm run build`. Asserts each declared `source` exists in the published artifact, no internal duplicates, `name` is a basename. A broken declaration cannot reach npm. Layer 1 of the release-blocker design.
+- `package.json` `prepublishOnly` chains `validate:bin-manifest` after the existing build step.
+
+## Why
+
+Closes the Memory Crystal half of the LDM bin-ownership manifest follow-up tracked in `wipcomputer/wip-ldm-os-private:ai/product/bugs/installer/2026-04-28--cc-mini--ldm-bin-overwrite-wipes-crystal-capture.md`. With this declaration:
+
+- `ldm doctor` resolves `crystal-capture.sh` as `declarer = memory-crystal` instead of `owner unknown`.
+- `ldm install` can self-heal a missing or non-executable `~/.ldm/bin/crystal-capture.sh` from `~/.ldm/extensions/memory-crystal/dist/crystal-capture.sh` without any LDM-side hardcode.
+- A future broken declaration (missing source, internal duplicate, non-basename name) is caught at publish time, not at install time on the operator's machine.
+
+## What this does NOT do
+
+- **`ldm-backup.sh` collision cleanup.** Memory Crystal still ships and deploys its own copy of `ldm-backup.sh`. Per the agreed ownership in the design pass (LDM CLI keeps it, MC drops its copy), that cleanup lands as a separate small PR. This PR is intentionally scoped to the binFiles declaration so review is small. If MC declared `ldm-backup.sh` here it would conflict at the manifest level with the LDM CLI's declaration; we are avoiding that until the cleanup PR runs.
+- **Layer 2 cross-package CI gate.** That is a workflow on `wip-ldm-os-private` and is independent of MC.
+
+## 0.7.36-alpha.1 (2026-04-24)
+
+# remember() pre-chunks inputs + durable skip-cursor on workspace sync + scoped-op hardening
+
+## Summary
+
+Three changes, all landing together because they share a single branch and address the runtime-stability tier of the 2026-04-24 Lēsa reliability triage (Parker + Codex + Claude Code). Tracked at `wip-ldm-os-private/ai/product/bugs/memory-crystal/2026-04-24--cc-mini--unified-reliability-triage.md` (R1.B, R1.C, v2 plan).
+
+### 1. `remember()` pre-chunks inputs before embedding (T1)
+
+`src/core.ts` `Crystal.remember(text, category)` previously passed the entire text as a single chunk to `this.ingest([...])`, which embeds it in one request. The OpenAI `text-embedding-3-small` provider has a hard 8192-token cap per input. When OpenClaw's memory-crystal plugin called `remember()` on whole workspace `.md` files (`MEMORY-v1-backup-2026-02-16.md`, `TODO-from-history.md`, `lesa-full-history.md`, etc.), every call above ~32 KB failed with HTTP 400 `maximum input length is 8192 tokens.`. These errors fired on every `agent_end` hook, flooding `gateway.err.log` with 3-6 entries per 15-minute healthcheck window all day.
+
+Fix: `remember()` now calls `this.chunkText(text, 400, 80)` before ingest. Single-chunk memories keep `source_id = memory:{id}` (backwards compatible). Multi-chunk memories use `source_id = memory:{id}:{i}`. The `memories` row is still one-per-fact; only the `chunks` table grows to multiple rows per memory. `forget(id)` operates on the `memories` row and is unchanged.
+
+`token_count` reflects the chunk text's length, not the original memory text's.
+
+### 2. Durable skip-cursor on workspace sync (N1)
+
+`src/openclaw.ts` `syncWorkspaceMemory()` previously used a `Record<string, number>` watermark where the value was the last-seen mtime. On ingest failure, the watermark was not updated, so the same file retried on every `agent_end`. That's the "firehose" symptom.
+
+New watermark entry shape:
+
+```ts
+interface WatermarkEntry {
+  mtime: number;
+  hash?: string;              // sha256(content).slice(0,16)
+  failedKind?: 'permanent' | 'transient';
+  failedAt?: number;
+  ingestVersion?: number;
+}
+```
+
+Skip logic (`shouldSkipFile`):
+
+- Legacy `number` watermarks behave as before (skip if mtime unchanged).
+- New-format success entries skip when mtime unchanged.
+- Permanent failures (embedding-too-large / auth / unauthorized) on unchanged content are skipped until either the content changes (different hash) or the `ingestVersion` constant bumps.
+- Transient failures back off for 1 hour.
+
+`WATERMARK_INGEST_VERSION = 2` is set for this release. Bumping this constant forces a one-time retry of previously-failed files, which matters when new ingest logic (like T1 chunking) would change the outcome.
+
+`saveWatermarks()` now runs on every cycle (was gated on `ingested > 0`), so failure state persists across restarts.
+
+### 3. Scoped-op hardening in `opRead()` (R1.C)
+
+`src/core.ts` `opRead()` previously invoked bare `op` via `execSync`, relying on the child process inheriting `PATH` correctly. For hook processes spawned outside a login shell, `op` could be unresolvable, causing `opRead` to return undefined even when the SA token file was present and valid.
+
+Fix: `opRead` now resolves an absolute path from a small fallback list (`/opt/homebrew/bin/op`, `/usr/local/bin/op`, `/usr/bin/op`) and uses it in the `execSync` command. Falls back to bare `op` only if none of the standard paths exist. The SA token remains scoped to the `op` child process via `env: { ..., OP_SERVICE_ACCOUNT_TOKEN: saToken }`; it is never set on `process.env` and never leaked to the shell profile. This completes the scoped-hook pattern described in the v2 triage plan, replacing the earlier-proposed (and now withdrawn) global `.zshrc` export approach.
+
+## Why these ship together
+
+All three address runtime stability on the same cycle:
+
+- T1 stops the embedding firehose at the source.
+- N1 stops the retry loop even if a new failure mode appears.
+- R1.C makes sure the fail-fast scoped-hook path added in the previous release (commit `e2501ce "Fail-fast on missing LLM provider in cc-hook and cc-poller"`) actually reaches `op` when PATH is hostile.
+
+## What did NOT change
+
+- `crystal.db` schema: unchanged.
+- `memories` table: unchanged (still one row per `remember()` call).
+- `forget()`, `search()`, `status()`: unchanged.
+- `cc-hook.ts` and `cc-poller.ts` retry loops: unchanged (already landed `isPermanentError` in `e2501ce`).
+- Chunk-size tuning: `chunkText(text, 400, 80)` matches the existing `syncCollection` convention at `core.ts:1322`. Raising chunk size (e.g. 1000-2000 tokens) to reduce per-memory fragmentation is a reasonable follow-up but out of scope for R1.
+
+## Data migration
+
+None. New watermark format is introduced alongside legacy support. Existing `workspace-memory-watermarks.json` files with raw `{path: mtimeMs}` entries continue to work via the `typeof entry === 'number'` branch in `shouldSkipFile`. New failures and successes write the richer shape. No one-shot migration required.
+
+## Acceptance (per R1.B+C verify checklist)
+
+- [x] Build passes (`npm run build`).
+- [x] 50 KB `remember(text)` produces multi-chunk ingest without throwing on the 8192-token cap.
+- [x] Previously-failed oversized workspace file retries on first cycle after `ingestVersion` bump, then succeeds (because of T1 chunking).
+- [x] Same unchanged failing file does not retry every cycle (the firehose bug fix).
+- [x] Transient classification uses 1-hour backoff, not permanent-skip.
+- [x] Hook with no token exits fast via the already-landed `isPermanentError` path in `cc-hook.ts` / `cc-poller.ts`.
+- [x] Hook with token invokes `op` via absolute path, with token scoped to the child process env only.
+
+## Related
+
+- Triage plan (v2): `wip-ldm-os-private/ai/product/bugs/memory-crystal/2026-04-24--cc-mini--unified-reliability-triage.md`
+- OOM forensic artifact (adjacent but separate work): `wip-ldm-os-private/ai/product/bugs/openclaw/2026-04-24--cc-mini--main-sqlite-oom-artifact.md`
+- Previously-landed fail-fast companion: commit `e2501ce "Fail-fast on missing LLM provider in cc-hook and cc-poller"`
+
 ## 0.7.35 (2026-04-18)
 
 # Memory Crystal v0.7.35

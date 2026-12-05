@@ -1070,19 +1070,22 @@ export class Crystal {
       VALUES (?, ?, 1.0, '[]', 'active', ?, ?)
     `);
     const result = stmt.run(text, category, now, now);
+    const memoryId = result.lastInsertRowid as number;
+    const textChunks = this.chunkText(text, 400, 80);
 
-    // Also ingest as a chunk for vector search
-    await this.ingest([{
-      text,
-      role: 'system',
+    // Also ingest as chunks for vector search. Pre-chunked so large inputs
+    // (e.g. whole workspace .md files) stay under the 8192-token provider cap.
+    await this.ingest(textChunks.map((chunkText, i) => ({
+      text: chunkText,
+      role: 'system' as const,
       source_type: 'manual',
-      source_id: `memory:${result.lastInsertRowid}`,
+      source_id: textChunks.length > 1 ? `memory:${memoryId}:${i}` : `memory:${memoryId}`,
       agent_id: 'system',
-      token_count: Math.ceil(text.length / 4),
+      token_count: Math.ceil(chunkText.length / 4),
       created_at: now,
-    }]);
+    })));
 
-    return result.lastInsertRowid as number;
+    return memoryId;
   }
 
   // ── Forget (deprecate a memory) ──
@@ -1568,10 +1571,23 @@ export function resolveConfig(overrides?: Partial<CrystalConfig>): CrystalConfig
   // Load .env file if it exists (doesn't override existing env vars)
   loadEnvFile(join(dataDir, '.env'));
 
-  // Resolve API keys: env/.env first, then 1Password fallback
-  const openaiApiKey = overrides?.openaiApiKey || process.env.OPENAI_API_KEY || opRead('OpenAI API', 'api key');
-  const googleApiKey = overrides?.googleApiKey || process.env.GOOGLE_API_KEY || opRead('Google AI', 'api key');
-  const remoteToken = overrides?.remoteToken || process.env.CRYSTAL_REMOTE_TOKEN || opRead('Memory Crystal Remote', 'token');
+  // Resolve API keys. Order (fastest first): explicit override -> env/.env ->
+  // local plaintext key file (~/.ldm/secrets or ~/.openclaw/secrets, mode 0600)
+  // -> 1Password fallback. The key-file step lets the per-turn CC Stop hook skip
+  // the `op` shell-out entirely (network + up to ~10s) once provisioned. op reads
+  // are memoized per process so repeated resolveConfig() calls never re-shell.
+  const openaiApiKey = resolveSecret({
+    override: overrides?.openaiApiKey, env: process.env.OPENAI_API_KEY,
+    fileName: 'openai-api-key', op: () => opRead('OpenAI API', 'api key'),
+  });
+  const googleApiKey = resolveSecret({
+    override: overrides?.googleApiKey, env: process.env.GOOGLE_API_KEY,
+    fileName: 'google-api-key', op: () => opRead('Google AI', 'api key'),
+  });
+  const remoteToken = resolveSecret({
+    override: overrides?.remoteToken, env: process.env.CRYSTAL_REMOTE_TOKEN,
+    fileName: 'crystal-remote-token', op: () => opRead('Memory Crystal Remote', 'token'),
+  });
 
   return {
     dataDir,
@@ -1608,9 +1624,59 @@ function loadEnvFile(path: string): void {
   }
 }
 
+/** Read a plaintext secret from a local key file. Checks ~/.ldm/secrets/<name>
+ *  first, then the legacy ~/.openclaw/secrets/<name>. Same lookup pattern as the
+ *  op SA-token file. Returns the trimmed contents, or undefined if absent/empty.
+ *  These files are meant to be user-provisioned once (mode 0600) from 1Password
+ *  so the per-turn hook never has to shell out to `op`. Nothing here writes them. */
+export function readLocalSecretFile(name: string, home: string = process.env.HOME || ''): string | undefined {
+  try {
+    let p = join(home, '.ldm', 'secrets', name);
+    if (!existsSync(p)) p = join(home, '.openclaw', 'secrets', name);
+    if (!existsSync(p)) return undefined;
+    return readFileSync(p, 'utf8').trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolve a single secret with a fixed precedence: explicit override, then env
+ *  var, then local key file, then the injected 1Password reader (called last and
+ *  only if everything above is empty). Pure and testable: inject `op` to avoid
+ *  ever shelling out in tests. */
+export function resolveSecret(opts: {
+  override?: string;
+  env?: string;
+  fileName: string;
+  op: () => string | undefined;
+  home?: string;
+}): string | undefined {
+  return opts.override
+    || opts.env
+    || readLocalSecretFile(opts.fileName, opts.home)
+    || opts.op();
+}
+
+// Per-process memo of op lookups. The CC Stop hook is a per-turn process, so this
+// cache lives exactly one "run": it collapses the repeated resolveConfig() calls
+// within a single hook invocation down to one `op` shell-out per distinct secret
+// (positive AND negative results cached). Cross-turn reuse must come from the key
+// file above, not from this cache.
+const _opReadCache = new Map<string, string | undefined>();
+
+/** Read a secret from 1Password via op CLI, memoized per process (see
+ *  _opReadCache). Falls back silently on failure. */
+function opRead(item: string, field: string): string | undefined {
+  const cacheKey = `${item} ${field}`;
+  if (_opReadCache.has(cacheKey)) return _opReadCache.get(cacheKey);
+  const value = opReadUncached(item, field);
+  _opReadCache.set(cacheKey, value);
+  return value;
+}
+
 /** Read a secret from 1Password via op CLI. Falls back silently on failure.
  *  Checks ~/.ldm/secrets/op-sa-token first, then ~/.openclaw/secrets/op-sa-token. */
-function opRead(item: string, field: string): string | undefined {
+function opReadUncached(item: string, field: string): string | undefined {
   try {
     const HOME = process.env.HOME || '';
     // Check LDM path first, then legacy OpenClaw path
@@ -1620,7 +1686,14 @@ function opRead(item: string, field: string): string | undefined {
     }
     if (!existsSync(saTokenPath)) return undefined;
     const saToken = readFileSync(saTokenPath, 'utf8').trim();
-    return execSync(`op read "op://Agent Secrets/${item}/${field}" 2>/dev/null`, {
+    // Prefer an absolute op binary path (scoped-hook pattern: no reliance on PATH inherited by
+    // child processes, no global shell-env exposure of the SA token); fall back to bare `op`.
+    const opPath = [
+      '/opt/homebrew/bin/op',
+      '/usr/local/bin/op',
+      '/usr/bin/op',
+    ].find((p) => existsSync(p)) || 'op';
+    return execSync(`${opPath} read "op://Agent Secrets/${item}/${field}" 2>/dev/null`, {
       encoding: 'utf8',
       env: { ...process.env, OP_SERVICE_ACCOUNT_TOKEN: saToken },
       timeout: 10000,

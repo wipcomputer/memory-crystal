@@ -28,6 +28,13 @@ import {
 } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+// True only when this file is the process entry point (invoked as
+// `node cc-hook.js ...`), false when imported (e.g. by the test script). Guards
+// the CLI/main() run-on-load so importing the module for unit tests does not
+// block on stdin.
+const IS_ENTRYPOINT = !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 const CC_AGENT_ID = getAgentId('claude-code');
 const RELAY_URL = process.env.CRYSTAL_RELAY_URL || '';
@@ -103,9 +110,32 @@ function saveWatermark(wm: Watermark): void {
 
 // ── Memory file sync watermark ──
 
+interface MemoryFileMark {
+  hash: string;
+  syncedAt: string;
+  // mtime+size high-water mark. When both match the file's current stat, we skip
+  // the readFileSync + sha256 entirely (the expensive per-run cost across ~65
+  // memory files). Optional so pre-upgrade marks (hash only) stay valid: a legacy
+  // mark simply forces one more read, after which the mtime/size fields populate.
+  mtimeMs?: number;
+  size?: number;
+}
+
 interface MemorySyncWatermark {
-  files: Record<string, { hash: string; syncedAt: string }>;
+  files: Record<string, MemoryFileMark>;
   lastRun: string | null;
+}
+
+/** True if a memory file must be read + hashed this run. Pure for testing.
+ *  Reads are needed when there is no mark, when the mark predates mtime/size
+ *  tracking, or when mtime or size changed since the mark was written. */
+export function memoryFileNeedsRead(
+  mark: MemoryFileMark | undefined,
+  stat: { mtimeMs: number; size: number },
+): boolean {
+  if (!mark) return true;
+  if (mark.mtimeMs === undefined || mark.size === undefined) return true;
+  return mark.mtimeMs !== stat.mtimeMs || mark.size !== stat.size;
 }
 
 function loadMemorySyncWatermark(): MemorySyncWatermark {
@@ -200,25 +230,37 @@ async function syncMemoryFiles(): Promise<number> {
   if (files.length === 0) return 0;
 
   const wm = loadMemorySyncWatermark();
-  const changed: Array<{ path: string; content: string; hash: string; frontmatter: MemoryFrontmatter; body: string }> = [];
+  const changed: Array<{ path: string; content: string; hash: string; frontmatter: MemoryFrontmatter; body: string; mtimeMs: number; size: number }> = [];
+  let refreshedMark = false; // a stat-only mark refresh still needs a watermark save
 
   for (const filePath of files) {
     try {
+      const st = statSync(filePath);
+      const mark = wm.files[filePath];
+      // Fast path: mtime+size unchanged -> skip read+hash (per-run saving across ~65 files).
+      if (!memoryFileNeedsRead(mark, st)) continue;
+
       const content = readFileSync(filePath, 'utf-8');
       if (content.trim().length === 0) continue;
 
       const hash = hashFileContent(content);
 
-      // Skip if unchanged since last sync
-      if (wm.files[filePath] && wm.files[filePath].hash === hash) continue;
+      // Content unchanged (file touched, or legacy hash-only mark): refresh the
+      // mtime/size mark so future runs hit the fast path; do not re-ingest.
+      if (mark && mark.hash === hash) {
+        wm.files[filePath] = { ...mark, hash, mtimeMs: st.mtimeMs, size: st.size };
+        refreshedMark = true;
+        continue;
+      }
 
       const { frontmatter, body } = parseFrontmatter(content);
-      changed.push({ path: filePath, content, hash, frontmatter, body });
+      changed.push({ path: filePath, content, hash, frontmatter, body, mtimeMs: st.mtimeMs, size: st.size });
     } catch {} // Skip unreadable files
   }
 
   if (changed.length === 0) {
-    saveMemorySyncWatermark(wm);
+    // Only rewrite the watermark if a mark was actually refreshed this run.
+    if (refreshedMark) saveMemorySyncWatermark(wm);
     return 0;
   }
 
@@ -230,7 +272,7 @@ async function syncMemoryFiles(): Promise<number> {
     // Memory file relay support can be added later.
     process.stderr.write(`[cc-memory-sync] skipping ${changed.length} files (relay mode not yet supported)\n`);
     for (const item of changed) {
-      wm.files[item.path] = { hash: item.hash, syncedAt: new Date().toISOString() };
+      wm.files[item.path] = { hash: item.hash, syncedAt: new Date().toISOString(), mtimeMs: item.mtimeMs, size: item.size };
     }
     saveMemorySyncWatermark(wm);
     return 0;
@@ -263,8 +305,8 @@ async function syncMemoryFiles(): Promise<number> {
       await crystal.remember(text.trim(), category);
       ingested++;
 
-      // Update watermark for this file
-      wm.files[item.path] = { hash: item.hash, syncedAt: new Date().toISOString() };
+      // Update watermark for this file (hash + mtime/size for the fast-path skip)
+      wm.files[item.path] = { hash: item.hash, syncedAt: new Date().toISOString(), mtimeMs: item.mtimeMs, size: item.size };
     } catch (err: any) {
       process.stderr.write(`[cc-memory-sync] error ingesting ${basename(item.path)}: ${err.message}\n`);
     }
@@ -283,19 +325,21 @@ interface ExtractedMessage {
   sessionId: string;
 }
 
-function extractMessages(filePath: string, lastByteOffset: number): {
+export function extractMessages(filePath: string, lastByteOffset: number): {
   messages: ExtractedMessage[];
   newByteOffset: number;
 } {
   const fileSize = statSync(filePath).size;
-  if (lastByteOffset >= fileSize) {
+  let startOffset = lastByteOffset;
+  if (startOffset > fileSize) startOffset = 0; // rotated/truncated: reprocess from 0
+  if (startOffset >= fileSize) {
     return { messages: [], newByteOffset: fileSize };
   }
 
   const fd = openSync(filePath, 'r');
-  const bufSize = fileSize - lastByteOffset;
+  const bufSize = fileSize - startOffset;
   const buf = Buffer.alloc(bufSize);
-  readSync(fd, buf, 0, bufSize, lastByteOffset);
+  readSync(fd, buf, 0, bufSize, startOffset);
   closeSync(fd);
 
   const lines = buf.toString('utf-8').split('\n').filter(Boolean);
@@ -543,7 +587,7 @@ async function ingestLocal(messages: ExtractedMessage[]): Promise<number> {
 
 // ── CLI commands ──
 
-const args = process.argv.slice(2);
+const args = IS_ENTRYPOINT ? process.argv.slice(2) : [];
 
 if (args.includes('--on')) {
   setCaptureEnabled(true);
@@ -672,4 +716,4 @@ async function main(): Promise<void> {
   }
 }
 
-main();
+if (IS_ENTRYPOINT) main();

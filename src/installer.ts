@@ -6,7 +6,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, cpSync, copyFileSyn
 import { join, dirname } from 'node:path';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ldmPaths, scaffoldLdm, deployCaptureScript, deployBackupScript, installCron, getAgentId, loadAgentConfig, saveAgentConfig } from './ldm.js';
+import { ldmPaths, scaffoldLdm, deployCaptureScript, installCron, getAgentId, loadAgentConfig, saveAgentConfig, verifyCaptureShim } from './ldm.js';
 
 const HOME = process.env.HOME || '';
 const LDM_ROOT = join(HOME, '.ldm');
@@ -792,10 +792,12 @@ export async function runInstallOrUpdate(options: {
 
   // Step 6: Deploy capture + backup scripts (MC-specific, always runs)
   try {
-    deployCaptureScript();
-    steps.push('Capture script deployed');
+    const dest = deployCaptureScript();
+    verifyCaptureShim(dest);
+    steps.push(`Capture script deployed: ${dest}`);
   } catch (err: any) {
-    steps.push(`Capture script failed: ${err.message}`);
+    steps.push(`Capture script verification FAILED: ${err.message}`);
+    throw err;
   }
 
   if (!state.cronInstalled || isFresh) {
@@ -810,10 +812,12 @@ export async function runInstallOrUpdate(options: {
   }
 
   try {
-    deployBackupScript();
-    steps.push('Backup script deployed');
+    if (!existsSync(join(ldmPaths().bin, 'ldm-backup.sh'))) {
+      throw new Error('expected ~/.ldm/bin/ldm-backup.sh (LDM CLI-owned); run "ldm install" first');
+    }
+    steps.push('Backup shim verified (LDM CLI-owned)');
   } catch (err: any) {
-    steps.push(`Backup script failed: ${err.message}`);
+    steps.push(`Backup shim verify failed: ${err.message}`);
   }
 
   // Step 6b: MLX local LLM (Apple Silicon only)

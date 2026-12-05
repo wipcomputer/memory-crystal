@@ -3,11 +3,11 @@
 //
 // Usage: crystal doctor
 
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import { join } from 'node:path';
 import { detectRole } from './role.js';
-import { ldmPaths, resolveStatePath } from './ldm.js';
+import { ldmPaths, resolveStatePath, captureShimPath, restoreCaptureShim } from './ldm.js';
 import { isBridgeInstalled, isBridgeRegistered } from './bridge.js';
 
 const HOME = process.env.HOME || '';
@@ -17,6 +17,8 @@ export interface DoctorCheck {
   status: 'ok' | 'warn' | 'fail';
   detail: string;
   fix?: string;
+  /** Optional heal action invoked by `crystal doctor --fix`. Returns a status string. */
+  heal?: () => string;
 }
 
 export async function runDoctor(): Promise<DoctorCheck[]> {
@@ -41,7 +43,7 @@ export async function runDoctor(): Promise<DoctorCheck[]> {
   checks.push(checkEmbeddingProvider(role.role));
 
   // 5. Capture cron
-  checks.push(checkCaptureCron());
+  checks.push(checkCaptureShim());
 
   // 6. CC Stop hook
   checks.push(checkCCHook());
@@ -405,4 +407,64 @@ function checkPrivateMode(): DoctorCheck {
     }
   } catch {}
   return { name: 'Private Mode', status: 'ok', detail: 'capture enabled' };
+}
+
+// ── Capture shim integrity ──
+// The cron line installCron() writes is sticky. If the shim file ever goes
+// missing (e.g. shared ~/.ldm/bin clobbered by another installer, manual
+// rm, or a restore from a backup that predated capture deployment), cron
+// keeps firing against a non-existent target and capture silently dies.
+// Distinguish three failure modes so doctor's diagnostic class is correct.
+export function checkCaptureShim(): DoctorCheck {
+  let crontab = '';
+  try {
+    crontab = execSync('crontab -l 2>/dev/null', { encoding: 'utf-8' });
+  } catch {}
+
+  if (!crontab.includes('crystal-capture')) {
+    return {
+      name: 'Capture',
+      status: 'warn',
+      detail: 'cron missing',
+      fix: 'crystal init',
+    };
+  }
+
+  const cronLine = crontab.split('\n').find(l => l.trim().startsWith('*') && l.includes('crystal-capture.sh')) || '';
+  const target = extractCronTarget(cronLine) || captureShimPath();
+  const isCanonical = target === captureShimPath();
+  if (!existsSync(target)) {
+    return {
+      name: 'Capture',
+      status: 'fail',
+      detail: `cron installed but target missing: ${target}`,
+      fix: isCanonical ? 'crystal doctor --fix  (or: crystal init)' : 'crystal init  (cron points at non-canonical path)',
+      heal: isCanonical ? () => `restored ${restoreCaptureShim()}` : undefined,
+    };
+  }
+  if ((statSync(target).mode & 0o111) === 0) {
+    return {
+      name: 'Capture',
+      status: 'fail',
+      detail: `cron target exists but not executable: ${target}`,
+      fix: isCanonical ? 'crystal doctor --fix  (or: chmod +x the target)' : 'crystal init  (cron points at non-canonical path)',
+      heal: isCanonical ? () => `restored ${restoreCaptureShim()}` : undefined,
+    };
+  }
+
+  return { name: 'Capture', status: 'ok', detail: `cron + target ok: ${target}` };
+}
+
+/**
+ * Extract the script path from a crystal-capture crontab line. The line
+ * format from installCron() is `* * * * * <path> >> <log> 2>&1`. We pull
+ * the first path-shaped token after the timing fields and resolve a
+ * leading `~` to HOME. Returns null if the line is unparseable.
+ */
+export function extractCronTarget(line: string): string | null {
+  const tokens = line.trim().split(/\s+/);
+  if (tokens.length < 6) return null;
+  const path = tokens[5];
+  if (!path || !path.includes('crystal-capture.sh')) return null;
+  return path.startsWith('~') ? join(HOME, path.slice(1)) : path;
 }

@@ -3,7 +3,7 @@
 // crystal search "query" | crystal remember "fact" | crystal forget <id> | crystal status
 
 import { Crystal, resolveConfig, createCrystal, type Chunk } from './core.js';
-import { scaffoldLdm, ldmPaths, ensureLdm, getAgentId, deployCaptureScript, deployBackupScript, installCron, installBackupLaunchAgent, removeCron } from './ldm.js';
+import { scaffoldLdm, ldmPaths, ensureLdm, getAgentId, deployCaptureScript, installCron, installBackupLaunchAgent, removeCron } from './ldm.js';
 import { existsSync, copyFileSync, symlinkSync, lstatSync, unlinkSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { execSync } from 'node:child_process';
@@ -26,7 +26,7 @@ Commands:
   crystal role                                Show current role (Core/Node/Standalone)
   crystal promote                             Promote this device to Crystal Core
   crystal demote [--relay <url>]              Demote this device to Crystal Node
-  crystal doctor                              Full health check with fix suggestions
+  crystal doctor [--fix]                      Full health check; --fix runs heal actions (e.g. restore missing capture shim)
 
   crystal cleanup [--dry-run]                  Clean orphaned vec/FTS entries
   crystal backup                              Run a backup now
@@ -164,6 +164,24 @@ async function main() {
         console.log(`       Fix: ${check.fix}`);
       }
     }
+    if ('fix' in flags) {
+      const healable = checks.filter(c => c.heal && c.status !== 'ok');
+      if (healable.length === 0) {
+        console.log('\nNothing to fix.');
+      } else {
+        console.log('\nApplying fixes...');
+        for (const check of healable) {
+          try {
+            const result = check.heal!();
+            console.log(`  [OK] ${check.name}: ${result}`);
+            check.status = 'ok';
+            check.detail = `healed: ${result}`;
+          } catch (err: any) {
+            console.log(`  [XX] ${check.name}: ${err.message}`);
+          }
+        }
+      }
+    }
     const fails = checks.filter(c => c.status === 'fail').length;
     const warns = checks.filter(c => c.status === 'warn').length;
     console.log(`\n${fails === 0 && warns === 0 ? 'All checks passed.' : `${fails} failures, ${warns} warnings.`}`);
@@ -176,7 +194,7 @@ async function main() {
     const subCmd = positional[0];
     if (subCmd === 'setup') {
       try {
-        deployBackupScript();
+        if (!existsSync(join(ldmPaths().bin, 'ldm-backup.sh'))) throw new Error('ldm-backup.sh missing at ~/.ldm/bin/. Run "ldm install" first (LDM CLI owns this shim).');
         const plistPath = installBackupLaunchAgent();
         console.log('Backup LaunchAgent installed.');
         console.log(`  Runs daily at 03:00`);
@@ -191,7 +209,7 @@ async function main() {
       const paths = ldmPaths();
       const scriptPath = join(paths.bin, 'ldm-backup.sh');
       if (!existsSync(scriptPath)) {
-        console.error(`Backup script not found. Run "crystal init" first.`);
+        console.error(`Backup script not found at ${scriptPath}. Run "ldm install" first (LDM CLI owns this shim).`);
         process.exit(1);
       }
       const keepFlag = flags.keep ? `--keep ${flags.keep}` : '';
