@@ -2,7 +2,7 @@
 // Central module for all LDM directory knowledge. Every other file imports paths from here.
 // LDM = Learning Dreaming Machines. ~/.ldm/ is the universal agent home.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -180,6 +180,43 @@ export function deployCaptureScript(): string {
   copyFileSync(scriptSrc, scriptDest);
   chmodSync(scriptDest, 0o755);
   return scriptDest;
+}
+
+// ── Capture shim integrity ──
+// The cron line written by installCron() is sticky. If the shim file at
+// ~/.ldm/bin/crystal-capture.sh ever goes missing, cron keeps firing
+// against a non-existent path and capture silently dies. These helpers
+// let installer + doctor verify and (on explicit request) restore it.
+
+export function captureShimPath(): string {
+  return join(ldmPaths().bin, 'crystal-capture.sh');
+}
+
+/** Throw if the capture shim is missing or not executable. */
+export function verifyCaptureShim(path: string = captureShimPath()): void {
+  if (!existsSync(path)) {
+    throw new Error(`capture shim missing at ${path}`);
+  }
+  if ((statSync(path).mode & 0o111) === 0) {
+    throw new Error(`capture shim not executable at ${path}`);
+  }
+}
+
+/**
+ * Restore the capture shim from the deployed extension dist path. Used by
+ * `crystal doctor --fix` when cron points at a missing target. Does nothing
+ * silently: returns the restored path or throws.
+ */
+export function restoreCaptureShim(): string {
+  const src = join(HOME, '.ldm', 'extensions', 'memory-crystal', 'dist', 'crystal-capture.sh');
+  if (!existsSync(src)) {
+    throw new Error(`canonical script missing at ${src}; run "crystal init"`);
+  }
+  const dest = captureShimPath();
+  mkdirSync(dirname(dest), { recursive: true });
+  copyFileSync(src, dest);
+  chmodSync(dest, 0o755);
+  return dest;
 }
 
 // ── Cron management ──

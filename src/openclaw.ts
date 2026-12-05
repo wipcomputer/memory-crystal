@@ -9,6 +9,7 @@ import {
   existsSync, readFileSync, writeFileSync, readdirSync, copyFileSync, statSync, mkdirSync,
 } from 'node:fs';
 import { join, basename } from 'node:path';
+import { createHash } from 'node:crypto';
 
 const PRIVATE_MODE_PATH = resolveStatePath('memory-capture-state.json');
 
@@ -114,7 +115,7 @@ function syncDirRecursive(srcDir: string, destDir: string, ext: string): void {
 
 const WORKSPACE_WATERMARK_FILE = 'workspace-memory-watermarks.json';
 
-type WatermarkMap = Record<string, number>; // filePath -> mtimeMs
+type WatermarkMap = Record<string, WatermarkEntry | number>; // legacy: number = raw mtimeMs
 
 function loadWatermarks(): WatermarkMap {
   try {
@@ -131,6 +132,61 @@ function loadWatermarks(): WatermarkMap {
 function saveWatermarks(watermarks: WatermarkMap): void {
   const path = stateWritePath(WORKSPACE_WATERMARK_FILE);
   writeFileSync(path, JSON.stringify(watermarks, null, 2), 'utf-8');
+}
+
+/**
+ * Durable skip-cursor metadata. Tracks per-file ingest state so failed files
+ * do not retry on every cycle. Hash-gated so content changes force a retry;
+ * ingestVersion-gated so logic changes (e.g. chunking rollout) force a retry too.
+ */
+const WATERMARK_INGEST_VERSION = 2;
+
+interface WatermarkEntry {
+  mtime: number;
+  hash?: string;
+  failedKind?: 'permanent' | 'transient';
+  failedAt?: number;
+  ingestVersion?: number;
+}
+
+function hashContent(content: string): string {
+  return createHash('sha256').update(content).digest('hex').slice(0, 16);
+}
+
+function isPermanentIngestError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('maximum input length')
+    || msg.includes('8192 tokens')
+    || msg.includes('too large')
+    || msg.includes('api key required')
+    || msg.includes('api key is required')
+    || msg.includes('invalid api key')
+    || msg.includes('unauthorized');
+}
+
+function shouldSkipFile(
+  entry: WatermarkEntry | number | undefined,
+  currentMtime: number,
+  currentHash: string,
+): boolean {
+  if (entry == null) return false;
+  // Legacy format: raw mtimeMs number. Skip if unchanged.
+  if (typeof entry === 'number') return currentMtime <= entry;
+  // Ingest logic bumped since entry was written ... force one retry (e.g. chunking rollout
+  // should let old "embedding-too-large" failures succeed under the new code path).
+  if ((entry.ingestVersion ?? 1) < WATERMARK_INGEST_VERSION) return false;
+  // Success (no failure recorded) AND mtime unchanged → already ingested, skip.
+  if (!entry.failedKind) return currentMtime <= entry.mtime;
+  // Content changed (different hash) → retry.
+  if (entry.hash != null && entry.hash !== currentHash) return false;
+  // Permanent failure with same content → skip.
+  if (entry.failedKind === 'permanent') return true;
+  // Transient failure with same content → backoff 1 hour.
+  if (entry.failedKind === 'transient') {
+    const ageMs = Date.now() - (entry.failedAt ?? 0);
+    return ageMs < 60 * 60 * 1000;
+  }
+  return false;
 }
 
 /** Valid memory categories from the Memory interface. */
@@ -208,13 +264,17 @@ async function syncWorkspaceMemory(
   for (const filePath of files) {
     try {
       const stat = statSync(filePath);
-      const lastMtime = watermarks[filePath] || 0;
+      const lastEntry = watermarks[filePath];
+      const lastMtime = typeof lastEntry === 'number' ? lastEntry : 0;
 
       // Skip if file hasn't changed since last capture
       if (stat.mtimeMs <= lastMtime) continue;
 
       const content = readFileSync(filePath, 'utf-8');
       if (!content || content.trim().length < 50) continue; // Skip near-empty files
+      const currentHash = hashContent(content);
+      // Hash + failure-state gated skip (handles new-format WatermarkEntry; legacy mtime check above handles old entries).
+      if (shouldSkipFile(watermarks[filePath], stat.mtimeMs, currentHash)) continue;
 
       // Determine category from frontmatter, default to 'fact'
       const category = parseFrontmatterType(content) || 'fact';
@@ -225,14 +285,32 @@ async function syncWorkspaceMemory(
       ingested++;
 
       // Update watermark for this file
-      watermarks[filePath] = stat.mtimeMs;
+      watermarks[filePath] = {
+        mtime: stat.mtimeMs,
+        hash: currentHash,
+        ingestVersion: WATERMARK_INGEST_VERSION,
+      };
     } catch (err: any) {
       logger.warn(`memory-crystal: workspace sync skipped ${basename(filePath)}: ${err.message}`);
+      // N1 durable skip-cursor: record the failure so unchanged content isn't retried every cycle.
+      try {
+        const stat = statSync(filePath);
+        const content = readFileSync(filePath, 'utf-8');
+        const failedKind: 'permanent' | 'transient' = isPermanentIngestError(err) ? 'permanent' : 'transient';
+        watermarks[filePath] = {
+          mtime: stat.mtimeMs,
+          hash: hashContent(content),
+          failedKind,
+          failedAt: Date.now(),
+          ingestVersion: WATERMARK_INGEST_VERSION,
+        };
+      } catch { /* file re-read failed; leave watermark unchanged */ }
     }
   }
 
+  // Always save watermarks ... N1 durable skip-cursor may have recorded failure state even when ingested === 0.
+  saveWatermarks(watermarks);
   if (ingested > 0) {
-    saveWatermarks(watermarks);
     logger.info(`memory-crystal: synced ${ingested} workspace memory file(s) to Crystal`);
   }
 
